@@ -1,6 +1,8 @@
 """CP3 · Khử mẫu gần trùng, chống rò rỉ tập kiểm định và tính cỡ mẫu hiệu dụng (ESS)."""
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 
@@ -10,7 +12,15 @@ def cosine_sim_matrix(A: np.ndarray, B: np.ndarray) -> np.ndarray:
     An toàn với vector không (chia cho max(||v||_2, 1e-12)).
     Ví dụ: A = [[1, 0]], B = [[1, 1], [0, 2]] -> [[0.707107, 0.0]].
     """
-    raise NotImplementedError("TODO CP3: cosine_sim_matrix")
+    A = np.asarray(A, dtype=float)
+    B = np.asarray(B, dtype=float)
+    if A.ndim == 1:
+        A = A[None, :]
+    if B.ndim == 1:
+        B = B[None, :]
+    An = A / np.maximum(np.linalg.norm(A, axis=1, keepdims=True), 1e-12)
+    Bn = B / np.maximum(np.linalg.norm(B, axis=1, keepdims=True), 1e-12)
+    return An @ Bn.T
 
 
 def dedup_and_decontaminate(
@@ -32,7 +42,38 @@ def dedup_and_decontaminate(
     Trả về `(final_keep_mask, stats)` với `stats` gồm:
         `candidates_in`, `dropped_val_leak`, `dropped_duplicate`, `kept_final`.
     """
-    raise NotImplementedError("TODO CP3: dedup_and_decontaminate")
+    embs = np.asarray(embs, dtype=float)
+    cand = np.asarray(candidate_mask, dtype=bool).ravel()
+    val_embs = np.asarray(val_embs, dtype=float)
+    keep = cand.copy()
+    idx = np.where(cand)[0]
+
+    dropped_leak = 0
+    if len(idx) > 0 and val_embs.size > 0 and len(val_embs) > 0:
+        max_sim = cosine_sim_matrix(embs[idx], val_embs).max(axis=1)
+        leak = max_sim >= leak_thresh
+        keep[idx[leak]] = False
+        dropped_leak = int(np.sum(leak))
+
+    dropped_dup = 0
+    remaining = np.where(keep)[0]
+    if len(remaining) > 0:
+        S = cosine_sim_matrix(embs[remaining], embs[remaining])
+        kept_local: list[int] = []
+        for j in range(len(remaining)):
+            if kept_local and float(np.max(S[j, kept_local])) >= dup_thresh:
+                keep[remaining[j]] = False
+                dropped_dup += 1
+            else:
+                kept_local.append(j)
+
+    stats = {
+        "candidates_in": int(np.sum(cand)),
+        "dropped_val_leak": dropped_leak,
+        "dropped_duplicate": dropped_dup,
+        "kept_final": int(np.sum(keep)),
+    }
+    return keep, stats
 
 
 def effective_sample_size(weights: np.ndarray) -> float:
@@ -42,7 +83,14 @@ def effective_sample_size(weights: np.ndarray) -> float:
     tổng số lượt mẫu = 1180, nhưng sum(w^2) = 980 + 2000 = 2980 -> ESS = 1180^2 / 2980 ≈ 467.25.
     Trả về 0.0 nếu mảng rỗng hoặc tổng trọng số <= 0.
     """
-    raise NotImplementedError("TODO CP3: effective_sample_size")
+    w = np.asarray(weights, dtype=float).ravel()
+    if w.size == 0:
+        return 0.0
+    total = float(np.sum(w))
+    sq = float(np.sum(w ** 2))
+    if total <= 0 or sq <= 0:
+        return 0.0
+    return total ** 2 / sq
 
 
 def select_informative_budget(
@@ -66,4 +114,28 @@ def select_informative_budget(
            theo `u_i` GIẢM DẦN (hoà thì chỉ số `i` nhỏ hơn đứng trước).
         5. Trả về mảng bool `selected_mask` dài bằng `len(labels)`.
     """
-    raise NotImplementedError("TODO CP3: select_informative_budget")
+    labels = np.asarray(labels).astype(int).ravel()
+    p = np.asarray(v1_probs, dtype=float).ravel()
+    keep_mask = np.asarray(keep_mask, dtype=bool).ravel()
+    selected = np.zeros(len(labels), dtype=bool)
+    cand = np.where(keep_mask)[0]
+    if len(cand) <= budget_k:
+        selected[cand] = True
+        return selected
+
+    u = 1.0 - np.abs(2.0 * p - 1.0)
+
+    def _rank(ids: np.ndarray) -> list[int]:
+        # u giảm dần, hoà thì chỉ số nhỏ trước (lexsort: khoá cuối là khoá chính)
+        return [int(i) for i in ids[np.lexsort((ids, -u[ids]))]]
+
+    q = int(math.floor(budget_k * min_class_ratio))
+    chosen: list[int] = []
+    chosen += _rank(cand[labels[cand] == 1])[:q]
+    chosen += _rank(cand[labels[cand] == 0])[:q]
+    chosen = chosen[:budget_k]
+    chosen_set = set(chosen)
+    rest = [i for i in _rank(cand) if i not in chosen_set]
+    chosen += rest[: max(0, budget_k - len(chosen))]
+    selected[chosen] = True
+    return selected
